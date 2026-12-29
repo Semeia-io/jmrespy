@@ -1099,7 +1099,8 @@ class JointModel:
             ci = np.array([0.025, 0.975]),
             M = 200,
             simulate = False,
-            interest_evt = 'survival'
+            interest_evt = 'survival',
+            return_b = False
         ):
         """Function which computes Cumulative Incidence Function of experiencing event between landmark time "last_time" and the horizon time "surv_times"  given the probability of not having
         experienced event before
@@ -1114,9 +1115,10 @@ class JointModel:
             M (scalar, optional): Number of Monte-Carlo points for computing prediction and confidence interval. Car be ignored if simulate = False. Defaults to 200.
             simulate (bool, optional): If True, prediction will be computed through a Monte-Carlo process giving mean, median and confidence interval of simulated predictions. If False, prediction is computed by maximizing posterior distribution of random effects. Defaults to False.
             interest_evt (str, optional): Name of event for wich prediction is computed, must be specified in competing risk setting. Defaults to 'survival'.
+            return_b (bool, optional): If True, also return the posterior modes of the random effects b estimated for each subject (a dict {subject: np.ndarray}). Defaults to False.
 
         Returns:
-            pd.DataFrame: Predictions with subject primary key, landmarks times, horizon times and predictions (['pi_evt'] if simulate = False and ['mean', 'median', 'lower', 'upper'] if simulate = True)
+            pd.DataFrame: Predictions with subject primary key, landmarks times, horizon times and predictions (['pi_evt'] if simulate = False and ['mean', 'median', 'lower', 'upper'] if simulate = True). If return_b is True, returns the tuple (predictions, {subject: modes_b}).
         """
 
         #Verify if model is fitted
@@ -1250,12 +1252,16 @@ class JointModel:
         #Dataframe summarising dynamic probabilities
         summary_predict = pd.DataFrame()
 
+        #Posterior modes of random effects per subject (returned when return_b is True)
+        b_modes = {}
+
         for i,subject in enumerate(subjects):
 
             log_posterior_b_dict_args['i'] = i
             out = minimize(fun = Log_posterior_b, x0 = np.zeros(sum(ncz_dict.values())), method = 'BFGS', args = (log_posterior_b_dict_args))
             modes_b = out.x
             cov_b = out.hess_inv
+            b_modes[subject] = modes_b
             
             if simulate:
 
@@ -1408,7 +1414,154 @@ class JointModel:
 
                 summary_predict = pd.concat([summary_predict, res], ignore_index=True)
 
-        
-        
-
+        if return_b:
+            return summary_predict, b_modes
         return summary_predict
+
+
+    def predict_longitudinal(
+            self,
+            new_data_baseline,
+            new_data_long,
+            id_var,
+            pred_times,
+            last_time = None,
+            scale = 'response',
+            return_b = False
+        ):
+        """Posterior expected trajectory E[y(t)] of each longitudinal marker ("trend curve").
+
+        For every subject, the empirical-Bayes mode of the random effects ``b`` is estimated
+        from the longitudinal history observed up to ``last_time`` (exactly as in
+        :meth:`Survfit_CIF`, so ``b`` combines the longitudinal and survival information),
+        then the marker value is reconstructed on a grid of times as
+        ``mu(t) = g^{-1}( X(t) @ (beta + b) )`` — identity link for gaussian markers,
+        logistic link for bernoulli markers. This is the same ``mu_y`` the model builds
+        internally (see utils/log_posterior_b.py) evaluated at arbitrary ``pred_times``.
+
+        Note: ``beta + b`` assumes the fixed- and random-effects designs coincide, which is
+        the parametrization this library supports (mi(t) = B0 + b0i + (B1 + b1i)*t).
+
+        Args:
+            new_data_baseline (pd.DataFrame): Baseline data, as in :meth:`Survfit_CIF`.
+            new_data_long (dict): Longitudinal follow-up up to landmark, as in :meth:`Survfit_CIF`.
+            id_var (str): Primary key linking baseline and longitudinal data.
+            pred_times (np.ndarray | dict): 1D array of times applied to every subject, or a
+                dict {subject_id: 1D array} to use a different grid per subject.
+            last_time (np.ndarray, optional): Landmark per subject. Defaults to each subject's
+                last longitudinal observation.
+            scale ({'response', 'link'}, optional): 'response' applies the inverse link
+                (probability for bernoulli markers); 'link' returns the linear predictor on the
+                model scale (e.g. log_creat, or the logit of a bernoulli marker). Defaults to 'response'.
+            return_b (bool, optional): If True, also return {subject: modes_b}. Defaults to False.
+
+        Returns:
+            pd.DataFrame in long format with columns [id_var, 'marker', 'time', 'pred'].
+            If return_b is True, returns the tuple (DataFrame, {subject: modes_b}).
+        """
+        from scipy.special import expit
+
+        if self.prop is None:
+            raise ValueError("Joint model isn't fitted. Please fit a model with JointModel.fit() before")
+        if scale not in ('response', 'link'):
+            raise ValueError("scale must be 'response' or 'link', you inputed '{}'".format(scale))
+
+        #Work on copies : setup below mirrors Survfit_CIF and must not mutate caller's frames
+        new_data_baseline = new_data_baseline.copy()
+        new_data_baseline.sort_values(id_var, inplace=True)
+        if new_data_baseline.isna().values.any():
+            raise ValueError("new_data_baseline contains missing values")
+
+        new_data_long = {key: new_data_long[key].copy() for key in self.long_keys}
+        id_l = {}
+        for key in self.long_keys:
+            new_data_long[key].reset_index(inplace=True, drop=True)
+            new_data_long[key].sort_values(id_var, inplace=True)
+            id_l[key], groups_u = pd.factorize(new_data_long[key][id_var].values)
+            if (groups_u != new_data_baseline[id_var].values).any():
+                raise ValueError("Missmatch between new_data_baseline and new_data_long subjects")
+            if new_data_long[key].isna().values.any():
+                raise ValueError("new_data_long[{}] contains missing values".format(key))
+
+        subjects = new_data_baseline[id_var].values
+
+        #last_time : landmark time of prediction (same default rule as Survfit_CIF)
+        if last_time is None:
+            last_time = np.array([np.concatenate([new_data_long[key].loc[new_data_long[key][id_var] == subject, self.time_var[key]].values for key in self.long_keys]).max() for subject in subjects])
+        elif isinstance(last_time, np.ndarray) and np.issubdtype(last_time.dtype, np.number):
+            if len(last_time) != len(subjects):
+                raise ValueError("If 'last_time' argument is a numpy array, it must have value for each subject in 'new_data_baseline'")
+        else:
+            raise ValueError("Not appropriated value for 'last_time' argument. Numeric vector or None is expected")
+
+        #Grid of prediction times per subject
+        if isinstance(pred_times, dict):
+            times_by_subject = {subject: np.asarray(pred_times[subject], dtype=float).flatten() for subject in subjects}
+        else:
+            grid = np.asarray(pred_times, dtype=float).flatten()
+            times_by_subject = {subject: grid for subject in subjects}
+
+        #Design matrices on the observed data + fitted parameters (identical to Survfit_CIF)
+        w = {risk: np.array(patsy.dmatrix(self.surv_object[risk].formula, new_data_baseline)) for risk in self.surv_keys}
+        design_fe = {key: patsy.dmatrices(self.lme_formula[key], new_data_long[key]) for key in self.long_keys}
+        design_re = {key: patsy.dmatrix(self.lme_re_formula[key], new_data_long[key]) for key in self.long_keys}
+        x_lme = {key: np.array(design_fe[key][1]) for key in self.long_keys}
+        z_lme = {key: np.array(design_re[key]) for key in self.long_keys}
+        ncz_dict = Dapply(z_lme, lambda x: x.shape[1], self.long_keys)
+        y_lme = {key: np.array(design_fe[key][0]).flatten() for key in self.long_keys}
+
+        thetas = np.array(self.prop['thetas']).flatten()
+        thetas_skel = self.prop['thetas_skel']
+        _, pos_betas, pos_sigma, pos_gammas, pos_alpha, pos_d_alpha, pos_sigma_t, pos_d_vc = Dict_skel(thetas_skel)
+        family_long = {key: 'gaussian' if pos_sigma[key] is not None else 'bernoulli' for key in self.long_keys}
+        betas = {key: thetas[pos_betas[key]] for key in self.long_keys}
+        sigma = {key: np.exp(thetas[pos_sigma[key]]) if family_long[key] == 'gaussian' else None for key in self.long_keys}
+        gammas = {risk: thetas[pos_gammas[risk]] for risk in self.surv_keys}
+        alpha = {risk: {key: thetas[pos_alpha[risk][key]] if pos_alpha[risk][key] is not None else None for key in self.long_keys} for risk in self.surv_keys}
+        d_alpha = {risk: {key: thetas[pos_d_alpha[risk][key]] if pos_d_alpha[risk][key] is not None else None for key in self.long_keys} for risk in self.surv_keys}
+        sigma_t = {risk: np.exp(thetas[pos_sigma_t[risk]]) for risk in self.surv_keys}
+        d_vc = Chol_transf(thetas[pos_d_vc])['res']
+
+        log_posterior_b_dict_args = {
+            'y_lme': y_lme, 'x_lme': x_lme, 'w': w, 'method': self.method,
+            'parametrization': self.parametrization, 'derivForm': self.derivForm,
+            'betas': betas, 'sigma': sigma, 'd_vc': d_vc, 'gammas': gammas,
+            'alpha_value': alpha, 'alpha_slope': d_alpha, 'sigma_t': sigma_t,
+            'surv_keys': self.surv_keys, 'long_keys': self.long_keys, 'id_l': id_l,
+            'last_time': last_time, 'f': Log_posterior_b, 'family_long': family_long,
+            'ncz_dict': ncz_dict
+        }
+
+        #Pre-build the fixed-effects design at the grid, per marker (LHS is a dummy for patsy)
+        lhs = {key: self.lme_formula[key].split('~')[0].strip() for key in self.long_keys}
+
+        rows = []
+        b_modes = {}
+        for i, subject in enumerate(subjects):
+
+            log_posterior_b_dict_args['i'] = i
+            out = minimize(fun = Log_posterior_b, x0 = np.zeros(sum(ncz_dict.values())), method = 'BFGS', args = (log_posterior_b_dict_args))
+            modes_b = out.x
+            b_modes[subject] = modes_b
+
+            #betas_b = beta + b, marker by marker (same slicing as Survfit_CIF)
+            begin_idx = 0
+            betas_b = {}
+            for key in self.long_keys:
+                end_idx = begin_idx + ncz_dict[key]
+                betas_b[key] = betas[key] + modes_b[begin_idx:end_idx]
+                begin_idx = end_idx
+
+            t_grid = times_by_subject[subject]
+            for key in self.long_keys:
+                grid_df = pd.DataFrame({id_var: subject, self.time_var[key]: t_grid, lhs[key]: 0.0})
+                x_grid = np.array(patsy.dmatrices(self.lme_formula[key], grid_df)[1])
+                eta = np.matmul(x_grid, betas_b[key])
+                pred = expit(eta) if (scale == 'response' and family_long[key] == 'bernoulli') else eta
+                for tt, pp in zip(t_grid, pred):
+                    rows.append({id_var: subject, 'marker': key, 'time': float(tt), 'pred': float(pp)})
+
+        result = pd.DataFrame(rows, columns=[id_var, 'marker', 'time', 'pred'])
+        if return_b:
+            return result, b_modes
+        return result
