@@ -36,3 +36,6 @@ At this date implemented JMSRE is available for the following settings :
 
 ## Installation
 Download the source code of the repository and then run `setup.py` in a terminal, at the root of the folder.
+
+## Demonstrator
+The DynKiGraft demonstrator (Streamlit interface for dynamic prediction after kidney transplant, built on this library) lives in its own repository: [Semeia-io/DynKiGraft](https://github.com/Semeia-io/DynKiGraft).
